@@ -19,3 +19,4 @@ sse-starlette==2.4.1
 langchain==1.7.1
 langchain-groq==1.2.1
 langchain-mcp-adapters==0.3.2
+langchain-google-genai
