@@ -1,0 +1,21 @@
+
+fastapi==0.115.12
+uvicorn[standard]==0.34.2
+SQLAlchemy==2.0.41
+psycopg[binary]==3.2.9
+pydantic-settings==2.9.1
+python-dotenv==1.1.0
+PyJWT==2.10.1
+pwdlib[argon2]==0.2.1
+email-validator==2.2.0
+alembic==1.16.1
+httpx==0.28.1
+pytest==8.4.0
+starlette==0.46.2
+mcp[cli]==1.30.0
+sse-starlette==2.4.1
+
+# Genie AI Agent - Groq and LangChain
+langchain==1.7.1
+langchain-groq==1.2.1
+langchain-mcp-adapters==0.3.2
