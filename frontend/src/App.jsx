@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   authAPI,
   restaurantAPI,
@@ -7,12 +7,33 @@ import {
   genieAPI,
 } from "./services/api";
 
+const AVAILABLE_CITIES = [
+  "Bengaluru",
+  "Mumbai",
+  "Delhi",
+  "Hyderabad",
+  "Chennai",
+  "Pune",
+];
+
 function App() {
   const [token, setToken] = useState(
     localStorage.getItem("twiggy_token")
   );
 
   const [profile, setProfile] = useState(null);
+  const [showProfile, setShowProfile] = useState(false);
+  const [profileDraft, setProfileDraft] = useState({
+    full_name: "",
+    phone: "",
+    city: "",
+    address_line: "",
+    postal_code: "",
+    diet: "veg",
+    allergens: "",
+    default_budget: 500,
+  });
+  const [profileSaving, setProfileSaving] = useState(false);
   const [restaurants, setRestaurants] = useState([]);
   const [selectedRestaurant, setSelectedRestaurant] = useState(null);
   const [menu, setMenu] = useState([]);
@@ -24,7 +45,7 @@ function App() {
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [city, setCity] = useState("Bangalore");
+  const [city, setCity] = useState("Bengaluru");
   const [search, setSearch] = useState("");
 
   const [menuFilters, setMenuFilters] = useState({
@@ -41,6 +62,10 @@ function App() {
   const [preview, setPreview] = useState(null);
   const [orders, setOrders] = useState([]);
   const [placedOrder, setPlacedOrder] = useState(null);
+  const [orderStatusEvents, setOrderStatusEvents] = useState([]);
+  const [orderStreamState, setOrderStreamState] = useState("disconnected");
+  const [orderStreamError, setOrderStreamError] = useState("");
+  const lastAnnouncedOrderStatusRef = useRef({ orderId: null, status: null });
   const [showOrders, setShowOrders] = useState(false);
   const [checkoutLoading, setCheckoutLoading] = useState(false);
   const [confirmingOrder, setConfirmingOrder] = useState(false);
@@ -65,10 +90,352 @@ function App() {
       content: "Hi! I'm Genie. I can help you find restaurants, explore menus, and manage your Twiggy order. What are you craving?",
     },
   ]);
+  const [voiceListening, setVoiceListening] = useState(false);
+  const [voiceSupported, setVoiceSupported] = useState(true);
+  const [voiceLanguage, setVoiceLanguage] = useState("en-IN");
+  const [speakReplies, setSpeakReplies] = useState(true);
+  const recognitionRef = useRef(null);
+  const voiceSubmitRef = useRef(false);
 
   useEffect(() => {
     if (token) loadProfile();
   }, [token]);
+
+  // Browser speech recognition is optional; text chat remains available everywhere.
+  useEffect(() => {
+    const SpeechRecognition =
+      window.SpeechRecognition || window.webkitSpeechRecognition;
+    setVoiceSupported(Boolean(SpeechRecognition));
+
+    return () => {
+      voiceSubmitRef.current = false;
+      recognitionRef.current?.stop();
+      window.speechSynthesis?.cancel();
+    };
+  }, []);
+
+  function startVoiceInput() {
+    const SpeechRecognition =
+      window.SpeechRecognition || window.webkitSpeechRecognition;
+
+    if (!SpeechRecognition) {
+      setVoiceSupported(false);
+      setError("Voice input is not supported in this browser. Please use Chrome or type your message.");
+      return;
+    }
+    if (genieLoading || voiceListening) return;
+
+    window.speechSynthesis?.cancel();
+    const recognition = new SpeechRecognition();
+    recognition.lang = voiceLanguage;
+    recognition.continuous = false;
+    recognition.interimResults = true;
+    recognition.maxAlternatives = 1;
+    recognitionRef.current = recognition;
+    voiceSubmitRef.current = true;
+    let finalTranscript = "";
+
+    recognition.onstart = () => {
+      setVoiceListening(true);
+      setError("");
+    };
+    recognition.onresult = (event) => {
+      let interimTranscript = "";
+      for (let index = event.resultIndex; index < event.results.length; index += 1) {
+        const transcript = event.results[index][0]?.transcript || "";
+        if (event.results[index].isFinal) finalTranscript += `${transcript} `;
+        else interimTranscript += transcript;
+      }
+      setGenieInput(`${finalTranscript}${interimTranscript}`.trim());
+    };
+    recognition.onerror = (event) => {
+      voiceSubmitRef.current = false;
+      setVoiceListening(false);
+      if (event.error !== "no-speech" && event.error !== "aborted") {
+        setError(`Voice input error: ${event.error}. You can type your message instead.`);
+      }
+    };
+    recognition.onend = () => {
+      setVoiceListening(false);
+      recognitionRef.current = null;
+      const spokenMessage = finalTranscript.trim();
+      const shouldSubmit = voiceSubmitRef.current;
+      voiceSubmitRef.current = false;
+      if (shouldSubmit && spokenMessage) {
+        setGenieInput("");
+        sendGenieMessage(spokenMessage);
+      }
+    };
+
+    try {
+      recognition.start();
+    } catch (err) {
+      voiceSubmitRef.current = false;
+      setVoiceListening(false);
+      setError("Unable to start the microphone. Please try again or type your message.");
+    }
+  }
+
+  function stopVoiceInput() {
+    voiceSubmitRef.current = false;
+    recognitionRef.current?.stop();
+    setVoiceListening(false);
+  }
+
+  function speakGenieReply(message) {
+    if (!speakReplies || !message?.trim() || !window.speechSynthesis) return;
+
+    // Keep Markdown in the chat UI, but convert it to plain text for speech.
+    const speechText = message
+      .replace(/```[\w-]*\s*([\s\S]*?)```/g, "$1") // Code fences
+      .replace(/`([^`]+)`/g, "$1") // Inline code
+      .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1") // Images
+      .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1") // Links
+      .replace(/^\s{0,3}#{1,6}\s+/gm, "") // Headings
+      .replace(/(\*\*|__)(.*?)\1/g, "$2") // Bold
+      .replace(/(\*|_)(.*?)\1/g, "$2") // Italic
+      .replace(/~~(.*?)~~/g, "$1") // Strikethrough
+      .replace(/^\s*[-+*]\s+/gm, "") // Unordered list markers
+      .replace(/^\s*\d+[.)]\s+/gm, "") // Ordered list markers
+      .replace(/^\s*[-*_]{3,}\s*$/gm, "") // Horizontal rules
+      .replace(/[\*_~#]/g, "") // Any remaining Markdown punctuation
+      .replace(/[|¦]/g, " ") // Table and separator pipes
+      .replace(/\p{Extended_Pictographic}/gu, " ") // Emoji and pictographs
+      .replace(/[\uFE0E\uFE0F\u200D]/g, "") // Emoji presentation and joiner marks
+      .replace(/&amp;/g, "and")
+      .replace(/&nbsp;/g, " ")
+      .replace(/&lt;/g, "less than")
+      .replace(/&gt;/g, "greater than")
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/[ \t]+/g, " ")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+
+    if (!speechText) return;
+
+    window.speechSynthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(speechText);
+    utterance.lang = voiceLanguage;
+    utterance.rate = 1;
+    window.speechSynthesis.speak(utterance);
+  }
+
+  const activeOrderId = placedOrder?.order_id || placedOrder?.id || null;
+
+  // Subscribe only while an order's detail screen is open. The order ID, not
+  // the changing status, controls the effect so status updates do not reconnect.
+  // Reconnects resume from the last processed history ID and reconcile missed events.
+  useEffect(() => {
+    if (!token || !activeOrderId) {
+      setOrderStatusEvents([]);
+      setOrderStreamState("disconnected");
+      setOrderStreamError("");
+      lastAnnouncedOrderStatusRef.current = { orderId: null, status: null };
+      return;
+    }
+
+    const controller = new AbortController();
+    let cancelled = false;
+    let lastEventId = null;
+    let hasLoadedInitialHistory = false;
+    const seenEventIds = new Set();
+    const terminalStatuses = new Set(["DELIVERED", "CANCELLED"]);
+
+    setOrderStatusEvents([]);
+    setOrderStreamState("connecting");
+    setOrderStreamError("");
+
+    function applyStatusUpdate(data, eventId, announce) {
+      if (!data?.status || cancelled) return;
+
+      const isDuplicate = Boolean(eventId && seenEventIds.has(eventId));
+      if (eventId && !isDuplicate) {
+        seenEventIds.add(eventId);
+        lastEventId = eventId;
+      }
+
+      const previousTracking = lastAnnouncedOrderStatusRef.current;
+      const previousStatus =
+        previousTracking.orderId === activeOrderId
+          ? previousTracking.status
+          : null;
+      const hasNewStatus = data.status !== previousStatus;
+
+      if (announce && !isDuplicate && previousStatus && hasNewStatus) {
+        const statusLabel = data.status.replaceAll("_", " ").toLowerCase();
+        const note = data.note ? ` ${data.note}` : "";
+        setGenieMessages((current) => [
+          ...current,
+          {
+            role: "assistant",
+            content: `Order update: Your order is now ${statusLabel}.${note}`,
+            orderUpdate: true,
+          },
+        ]);
+      }
+
+      // Do not let a repeated snapshot move the remembered status backwards.
+      if (!isDuplicate || hasNewStatus) {
+        lastAnnouncedOrderStatusRef.current = {
+          orderId: activeOrderId,
+          status: data.status,
+        };
+      }
+
+      setOrderStreamState(
+        terminalStatuses.has(data.status) ? "complete" : "connected"
+      );
+      setOrderStreamError("");
+
+      setPlacedOrder((current) => {
+        if (!current || (current.order_id || current.id) !== activeOrderId) {
+          return current;
+        }
+        return { ...current, status: data.status };
+      });
+
+      if (!isDuplicate) {
+        setOrderStatusEvents((current) => {
+          if (eventId && current.some((entry) => entry.id === eventId)) {
+            return current;
+          }
+          return [
+            ...current,
+            {
+              id: eventId || `${data.status}-${data.changed_at || Date.now()}`,
+              ...data,
+            },
+          ];
+        });
+      }
+    }
+
+    async function syncOrderHistory(announceNewEvents) {
+      const historyResponse = await orderAPI.history(activeOrderId);
+      if (cancelled) return;
+
+      const history = Array.isArray(historyResponse.data)
+        ? historyResponse.data
+        : [];
+
+      if (!hasLoadedInitialHistory) {
+        setOrderStatusEvents(history);
+        for (const entry of history) {
+          if (entry.id) {
+            seenEventIds.add(entry.id);
+            lastEventId = entry.id;
+          }
+        }
+
+        const latest = history[history.length - 1];
+        if (latest?.status) {
+          lastAnnouncedOrderStatusRef.current = {
+            orderId: activeOrderId,
+            status: latest.status,
+          };
+          setPlacedOrder((current) => {
+            if (!current || (current.order_id || current.id) !== activeOrderId) {
+              return current;
+            }
+            return { ...current, status: latest.status };
+          });
+        }
+
+        hasLoadedInitialHistory = true;
+        return;
+      }
+
+      // Reconcile transitions that occurred while the browser or backend was offline.
+      for (const entry of history) {
+        if (cancelled) return;
+        if (entry.id && seenEventIds.has(entry.id)) continue;
+        applyStatusUpdate(entry, entry.id, announceNewEvents);
+      }
+
+      if (history.length > 0) {
+        const latest = history[history.length - 1];
+        if (latest.id) lastEventId = latest.id;
+      }
+    }
+
+    function waitBeforeReconnect(milliseconds) {
+      return new Promise((resolve) => setTimeout(resolve, milliseconds));
+    }
+
+    async function startOrderTracking() {
+      let reconnectDelay = 1000;
+
+      try {
+        await syncOrderHistory(false);
+      } catch (err) {
+        if (cancelled || err.name === "AbortError") return;
+        setOrderStreamError("Previous status history could not be loaded. Retrying…");
+      }
+
+      while (!cancelled) {
+        const currentStatus = lastAnnouncedOrderStatusRef.current.status;
+        if (terminalStatuses.has(currentStatus)) {
+          setOrderStreamState("complete");
+          return;
+        }
+
+        setOrderStreamState(hasLoadedInitialHistory ? "connecting" : "reconnecting");
+
+        try {
+          await orderAPI.streamStatus(
+            activeOrderId,
+            ({ id, data }) => {
+              if (cancelled) return;
+              reconnectDelay = 1000;
+              applyStatusUpdate(data, id, true);
+            },
+            controller.signal,
+            lastEventId
+          );
+
+          if (cancelled) return;
+          if (terminalStatuses.has(lastAnnouncedOrderStatusRef.current.status)) {
+            setOrderStreamState("complete");
+            return;
+          }
+          setOrderStreamState("reconnecting");
+          setOrderStreamError("Live connection ended. Reconnecting…");
+        } catch (err) {
+          if (cancelled || err.name === "AbortError") return;
+          setOrderStreamState("reconnecting");
+          setOrderStreamError(
+            `${err.message || "Live order updates are temporarily unavailable."} Reconnecting…`
+          );
+        }
+
+        // Recover any status transitions missed during the interruption before resuming SSE.
+        try {
+          await syncOrderHistory(hasLoadedInitialHistory);
+        } catch (err) {
+          if (cancelled || err.name === "AbortError") return;
+          setOrderStreamError("Unable to refresh order history. Retrying live updates…");
+        }
+
+        if (terminalStatuses.has(lastAnnouncedOrderStatusRef.current.status)) {
+          setOrderStreamState("complete");
+          setOrderStreamError("");
+          return;
+        }
+
+        setOrderStreamState("reconnecting");
+        await waitBeforeReconnect(reconnectDelay);
+        reconnectDelay = Math.min(reconnectDelay * 2, 30000);
+      }
+    }
+
+    startOrderTracking();
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [token, activeOrderId]);
 
   async function loadProfile() {
     try {
@@ -79,6 +446,79 @@ function App() {
       logout();
     }
   }
+
+  function openProfile() {
+    if (!profile) return;
+
+    setProfileDraft({
+      full_name: profile.full_name || "",
+      phone: profile.phone || "",
+      city: profile.city || "",
+      address_line: profile.address_line || "",
+      postal_code: profile.postal_code || "",
+      diet: profile.diet || "veg",
+      allergens: (profile.allergens || []).join(", "),
+      default_budget: profile.default_budget ?? 500,
+    });
+
+    setShowProfile(true);
+    setShowOrders(false);
+    setPreview(null);
+    setPlacedOrder(null);
+    setSelectedRestaurant(null);
+    setError("");
+    setNotice("");
+  }
+
+  function closeProfile() {
+    setShowProfile(false);
+    setError("");
+  }
+
+  async function saveProfile(event) {
+    event.preventDefault();
+
+    if (profileSaving) return;
+
+    setProfileSaving(true);
+    setError("");
+    setNotice("");
+
+    const payload = {
+      full_name: profileDraft.full_name.trim(),
+      phone: profileDraft.phone.trim() || null,
+      city: profileDraft.city.trim(),
+      address_line: profileDraft.address_line.trim() || null,
+      postal_code: profileDraft.postal_code.trim() || null,
+      diet: profileDraft.diet,
+      allergens: profileDraft.allergens
+        .split(",")
+        .map((item) => item.trim().toLowerCase())
+        .filter(Boolean),
+      default_budget: Number(profileDraft.default_budget),
+    };
+
+    try {
+      const response = await authAPI.updateProfile(payload);
+
+      setProfile(response.data);
+      setCity(response.data.city);
+      setShowProfile(false);
+      setNotice("Your profile has been updated successfully.");
+    } catch (err) {
+      const detail = err.response?.data?.detail;
+
+      setError(
+        Array.isArray(detail)
+          ? detail.map((item) => item.msg).join(", ")
+          : typeof detail === "string"
+            ? detail
+            : "Unable to update your profile."
+      );
+    } finally {
+      setProfileSaving(false);
+    }
+  }  
 
   async function handleLogin(event) {
     event.preventDefault();
@@ -108,6 +548,11 @@ function App() {
     setMenu([]);
     setSelectedRestaurant(null);
     setCart({ items: [], item_count: 0, subtotal: 0 });
+    setPlacedOrder(null);
+    setOrderStatusEvents([]);
+    setOrderStreamState("disconnected");
+    setOrderStreamError("");
+    lastAnnouncedOrderStatusRef.current = { orderId: null, status: null };
     localStorage.removeItem("twiggy_genie_conversation_id");
     const newConversationId = window.crypto?.randomUUID
       ? window.crypto.randomUUID()
@@ -308,52 +753,131 @@ function App() {
     }
   }, [profile]);
 
-  async function sendGenieMessage(messageText = genieInput) {
-    const message = messageText.trim();
-    if (!message || genieLoading) return;
+  
+async function sendGenieMessage(messageText = genieInput) {
+  const message = messageText.trim();
 
-    setGenieInput("");
-    setGenieLoading(true);
-    setError("");
-    setGenieMessages((current) => [...current, { role: "user", content: message }]);
+  if (!message || genieLoading) return;
 
-    try {
-      const response = await genieAPI.chat(message, conversationId);
-      const answer = response.data?.response ?? response.data?.message ?? response.data;
-      const answerText = Array.isArray(answer)
-        ? answer
-            .filter((block) => block && block.type === "text")
-            .map((block) => block.text || "")
-            .join("\n")
-        : typeof answer === "string"
-          ? answer
-          : JSON.stringify(answer);
+  setGenieInput("");
+  setGenieLoading(true);
+  setError("");
 
-      setGenieMessages((current) => [
-        ...current,
-        {
-          role: "assistant",
-          content: answerText || "I couldn't generate a response. Please try again.",
-        },
-      ]);
+  const assistantIndex = genieMessages.length + 1;
 
-      // Genie may have added or removed cart items through its MCP tools.
-      await loadCart();
-    } catch (err) {
-      const detail = err.response?.data?.detail;
-      const messageText = Array.isArray(detail)
-        ? detail.map((item) => item.msg || item.message || "").filter(Boolean).join(", ")
-        : typeof detail === "string"
-          ? detail
-          : "Genie is temporarily unavailable. Please try again.";
-      setGenieMessages((current) => [
-        ...current,
-        { role: "assistant", content: messageText },
-      ]);
-    } finally {
-      setGenieLoading(false);
-    }
+  setGenieMessages((current) => [
+    ...current,
+    { role: "user", content: message },
+    {
+      role: "assistant",
+      content: "",
+      trace: [],
+      streaming: true,
+    },
+  ]);
+
+  function updateAssistant(updater) {
+    setGenieMessages((current) =>
+      current.map((item, index) =>
+        index === assistantIndex
+          ? updater(item)
+          : item
+      )
+    );
   }
+
+  try {
+    let completedReply = "";
+    await genieAPI.streamChat(
+      message,
+      conversationId,
+      ({ event, data }) => {
+        switch (event) {
+          case "tool_start":
+            updateAssistant((item) => ({
+              ...item,
+              trace: [
+                ...(item.trace || []),
+                {
+                  tool: data.tool,
+                  status: "running",
+                  message: data.message,
+                },
+              ],
+            }));
+            break;
+
+          case "tool_end":
+            updateAssistant((item) => {
+              const trace = [...(item.trace || [])];
+
+              // Complete the latest matching invocation.
+              const index = trace.findLastIndex(
+                (entry) =>
+                  entry.tool === data.tool &&
+                  entry.status === "running"
+              );
+
+              if (index !== -1) {
+                trace[index] = {
+                  ...trace[index],
+                  status: "completed",
+                  message: data.message,
+                };
+              }
+
+              return { ...item, trace };
+            });
+            break;
+
+          case "token":
+            completedReply += data.content || "";
+            updateAssistant((item) => ({
+              ...item,
+              content: item.content + (data.content || ""),
+            }));
+            break;
+
+          case "done":
+            updateAssistant((item) => ({
+              ...item,
+              streaming: false,
+            }));
+            speakGenieReply(completedReply);
+            break;
+
+          case "error":
+            updateAssistant((item) => ({
+              ...item,
+              content:
+                item.content ||
+                data.message ||
+                "Genie encountered an error.",
+              streaming: false,
+            }));
+            break;
+
+          default:
+            console.warn("Unknown Genie SSE event:", event);
+        }
+      }
+    );
+
+    await loadCart();
+  } catch (err) {
+    updateAssistant((item) => ({
+      ...item,
+      content:
+        item.content ||
+        err.message ||
+        "Genie is temporarily unavailable. Please try again.",
+      streaming: false,
+    }));
+  } finally {
+    setGenieLoading(false);
+  }
+}
+
 
   function startNewGenieConversation() {
     const newId = window.crypto?.randomUUID
@@ -565,6 +1089,12 @@ function backToRestaurants() {
           <span>{profile?.full_name || "Customer"}</span>
           <button
               className="cart-header-button"
+              onClick={openProfile}
+            >
+              My Profile
+          </button>
+          <button
+              className="cart-header-button"
               onClick={openOrderHistory}
             >
               My Orders
@@ -577,7 +1107,192 @@ function backToRestaurants() {
       </header>
 
       <main className="content">
-        {preview && (
+        {showProfile && (
+          <section className="profile-section">
+            <button
+              className="back-button"
+              onClick={closeProfile}
+            >
+              ← Back to restaurants
+            </button>
+
+            <p className="eyebrow">ACCOUNT SETTINGS</p>
+            <h1>My Profile</h1>
+            <p className="muted">
+              Manage your delivery details and food preferences.
+              Genie uses these details when helping you choose food.
+            </p>
+
+            <form className="profile-card" onSubmit={saveProfile}>
+              <div className="profile-form-grid">
+                <div className="field">
+                  <label>Full name</label>
+                  <input
+                    value={profileDraft.full_name}
+                    onChange={(e) =>
+                      setProfileDraft({
+                        ...profileDraft,
+                        full_name: e.target.value,
+                      })
+                    }
+                    minLength={2}
+                    maxLength={150}
+                    required
+                  />
+                </div>
+
+                <div className="field">
+                  <label>Email address</label>
+                  <input
+                    value={profile?.email || ""}
+                    disabled
+                    readOnly
+                  />
+                  <span className="profile-help">
+                    Email address cannot be changed here.
+                  </span>
+                </div>
+
+                <div className="field">
+                  <label>Phone number</label>
+                  <input
+                    type="tel"
+                    value={profileDraft.phone}
+                    onChange={(e) =>
+                      setProfileDraft({
+                        ...profileDraft,
+                        phone: e.target.value,
+                      })
+                    }
+                    placeholder="Enter phone number"
+                  />
+                </div>
+
+                <div className="field">
+                  <label>Delivery city</label>
+                  <select
+                    value={profileDraft.city}
+                    onChange={(e) =>
+                      setProfileDraft({
+                        ...profileDraft,
+                        city: e.target.value,
+                      })
+                    }
+                    required
+                  >
+                    <option value="">Select your city</option>
+                    {AVAILABLE_CITIES.map((availableCity) => (
+                      <option key={availableCity} value={availableCity}>
+                        {availableCity}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="field profile-full-width">
+                  <label>Delivery address</label>
+                  <textarea
+                    value={profileDraft.address_line}
+                    onChange={(e) =>
+                      setProfileDraft({
+                        ...profileDraft,
+                        address_line: e.target.value,
+                      })
+                    }
+                    rows={3}
+                    placeholder="Enter your delivery address"
+                  />
+                </div>
+
+                <div className="field">
+                  <label>Postal code</label>
+                  <input
+                    value={profileDraft.postal_code}
+                    onChange={(e) =>
+                      setProfileDraft({
+                        ...profileDraft,
+                        postal_code: e.target.value,
+                      })
+                    }
+                    placeholder="Enter postal code"
+                  />
+                </div>
+
+                <div className="field">
+                  <label>Dietary preference</label>
+                  <select
+                    value={profileDraft.diet}
+                    onChange={(e) =>
+                      setProfileDraft({
+                        ...profileDraft,
+                        diet: e.target.value,
+                      })
+                    }
+                  >
+                    <option value="veg">Vegetarian</option>
+                    <option value="nonveg">Non-vegetarian</option>
+                    <option value="jain">Jain</option>
+                    <option value="eggetarian">Eggetarian</option>
+                  </select>
+                </div>
+
+                <div className="field">
+                  <label>Food allergens</label>
+                  <input
+                    value={profileDraft.allergens}
+                    onChange={(e) =>
+                      setProfileDraft({
+                        ...profileDraft,
+                        allergens: e.target.value,
+                      })
+                    }
+                    placeholder="e.g. peanut, soy, dairy"
+                  />
+                  <span className="profile-help">
+                    Separate multiple allergens with commas.
+                  </span>
+                </div>
+
+                <div className="field">
+                  <label>Default food budget (₹)</label>
+                  <input
+                    type="number"
+                    min="1"
+                    step="1"
+                    value={profileDraft.default_budget}
+                    onChange={(e) =>
+                      setProfileDraft({
+                        ...profileDraft,
+                        default_budget: e.target.value,
+                      })
+                    }
+                    required
+                  />
+                </div>
+              </div>
+
+              <div className="profile-actions">
+                <button
+                  type="button"
+                  className="outline-button"
+                  onClick={closeProfile}
+                  disabled={profileSaving}
+                >
+                  Cancel
+                </button>
+
+                <button
+                  type="submit"
+                  className="primary-button"
+                  disabled={profileSaving}
+                >
+                  {profileSaving ? "Saving..." : "Save profile"}
+                </button>
+              </div>
+            </form>
+          </section>
+        )}
+        {!showProfile && preview && (
           <section className="checkout-section">
             <button className="back-button" onClick={() => setPreview(null)}>
               ← Back to browsing
@@ -668,7 +1383,7 @@ function backToRestaurants() {
           </section>
         )}
 
-        {placedOrder && (
+        {!showProfile && placedOrder && (
           <section className="order-success-section">
             <div className="success-icon">✓</div>
             <p className="eyebrow">ORDER DETAILS</p>
@@ -678,6 +1393,43 @@ function backToRestaurants() {
                 <span>Order ID</span>
                 <strong>{placedOrder.order_id || placedOrder.id}</strong>
                 <span className="order-status">{placedOrder.status || "Status unavailable"}</span>
+              </div>
+
+              <div className="order-live-panel" aria-live="polite">
+                <div className="order-live-heading">
+                  <span className={`order-live-indicator ${orderStreamState === "connected" ? "is-live" : ""}`} />
+                  <strong>Live order updates</strong>
+                  <span className="order-live-connection">
+                    {orderStreamState === "connected" ? "Connected" :
+                      orderStreamState === "complete" ? "Tracking complete" :
+                      orderStreamState === "connecting" ? "Connecting…" :
+                      orderStreamState === "reconnecting" ? "Reconnecting…" :
+                      orderStreamState === "error" ? "Unavailable" : "Not connected"}
+                  </span>
+                </div>
+
+                {orderStreamError && <p className="order-live-error">{orderStreamError}</p>}
+
+                {orderStatusEvents.length > 0 ? (
+                  <ol className="order-live-timeline">
+                    {orderStatusEvents.map((entry, index) => (
+                      <li className="order-live-event" key={entry.id || `${entry.status}-${index}`}>
+                        <span className="order-live-event-marker" />
+                        <div className="order-live-event-content">
+                          <strong>{(entry.status || "UPDATE").replaceAll("_", " ")}</strong>
+                          {entry.note && <p>{entry.note}</p>}
+                          {entry.changed_at && (
+                            <time dateTime={entry.changed_at}>
+                              {new Date(entry.changed_at).toLocaleString()}
+                            </time>
+                          )}
+                        </div>
+                      </li>
+                    ))}
+                  </ol>
+                ) : (
+                  <p className="order-live-empty">Waiting for the latest order status…</p>
+                )}
               </div>
 
               {placedOrder.restaurant_name && <h3>{placedOrder.restaurant_name}</h3>}
@@ -716,7 +1468,7 @@ function backToRestaurants() {
           </section>
         )}
 
-        {showOrders && (
+        {!showProfile && showOrders && (
           <section className="orders-section">
             <button className="back-button" onClick={backToRestaurants}>
               ← Back to restaurants
@@ -764,7 +1516,7 @@ function backToRestaurants() {
           </section>
         )}
 
-        {!preview && !placedOrder && !showOrders && (
+        {!showProfile && !preview && !placedOrder && !showOrders && (
           !selectedRestaurant ? (
           <>
             <section className="welcome-section">
@@ -781,12 +1533,18 @@ function backToRestaurants() {
             >
               <div className="field">
                 <label>Delivery city</label>
-                <input
+                <select
                   value={city}
                   onChange={(e) => setCity(e.target.value)}
-                  placeholder="Enter city"
                   required
-                />
+                >
+                  <option value="">Select your city</option>
+                  {AVAILABLE_CITIES.map((availableCity) => (
+                    <option key={availableCity} value={availableCity}>
+                      {availableCity}
+                    </option>
+                  ))}
+                </select>
               </div>
 
               <div className="field search-field">
@@ -1189,22 +1947,68 @@ function backToRestaurants() {
               </div>
             </div>
 
+            
             <div className="genie-messages" aria-live="polite">
               {genieMessages.map((item, index) => (
                 <div
-                  className={`genie-message ${item.role === "user" ? "genie-user-message" : "genie-assistant-message"}`}
+                  className={`genie-message ${
+                    item.role === "user"
+                      ? "genie-user-message"
+                      : "genie-assistant-message"
+                  }`}
                   key={`${index}-${item.role}`}
                 >
+                  {item.trace?.length > 0 && (
+                    <div className="genie-tool-trace">
+                      {item.trace.map((trace, traceIndex) => (
+                        <div
+                          className="genie-tool-item"
+                          key={`${trace.tool}-${traceIndex}`}
+                        >
+                          <span>
+                            {trace.status === "running" ? "⏳" : "✓"}
+                          </span>
+
+                          <span>{trace.message}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
                   {item.content}
+
+                  {item.streaming && (
+                    <span className="genie-streaming-indicator">
+                      ▍
+                    </span>
+                  )}
                 </div>
               ))}
-              {genieLoading && (
-                <div className="genie-message genie-assistant-message genie-typing">
-                  Genie is thinking...
-                </div>
-              )}
             </div>
 
+            <div className="genie-voice-controls">
+              <label className="genie-voice-language">
+                Voice language
+                <select
+                  value={voiceLanguage}
+                  onChange={(event) => setVoiceLanguage(event.target.value)}
+                  disabled={voiceListening}
+                  aria-label="Voice language"
+                >
+                  <option value="en-IN">English (India)</option>
+                  <option value="hi-IN">Hindi / Hinglish</option>
+                </select>
+              </label>
+              <button
+                type="button"
+                className="genie-icon-button"
+                onClick={() => setSpeakReplies((enabled) => !enabled)}
+                aria-pressed={speakReplies}
+                title={speakReplies ? "Mute Genie voice replies" : "Enable Genie voice replies"}
+              >
+                {speakReplies ? "🔊 Voice on" : "🔇 Voice off"}
+              </button>
+            </div>
             <form
               className="genie-input-form"
               onSubmit={(event) => {
@@ -1218,17 +2022,31 @@ function backToRestaurants() {
                 placeholder="Ask Genie what you'd like to eat..."
                 aria-label="Message Genie"
                 maxLength={5000}
-                disabled={genieLoading}
+                disabled={genieLoading || voiceListening}
               />
+              <button
+                type="button"
+                className="genie-icon-button"
+                onClick={voiceListening ? stopVoiceInput : startVoiceInput}
+                disabled={genieLoading || !voiceSupported}
+                aria-label={voiceListening ? "Stop voice input" : "Start voice input"}
+                title={!voiceSupported ? "Voice input is not supported in this browser" : voiceListening ? "Stop listening" : "Speak to Genie"}
+              >
+                {voiceListening ? "■ Stop" : "🎙️ Speak"}
+              </button>
               <button
                 type="submit"
                 className="primary-button"
-                disabled={genieLoading || !genieInput.trim()}
+                disabled={genieLoading || !genieInput.trim() || voiceListening}
               >
                 Send
               </button>
             </form>
-            <p className="genie-hint">Genie can use your Twiggy profile and cart to assist with ordering.</p>
+            <p className="genie-hint">
+              {voiceListening
+                ? "Listening… speak now. Genie will process your request when you finish."
+                : "Genie can use your Twiggy profile and cart to assist with ordering. Voice input works best in Chrome."}
+            </p>
           </section>
         )}
 

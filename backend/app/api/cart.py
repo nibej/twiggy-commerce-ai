@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session, joinedload
 from app.core.database import get_db
 from app.models import Cart, CartItem, Dish, Restaurant, User, UserProfile
 from app.api.auth import get_current_user
+from app.services.location import validate_restaurant_city_for_user
 
 
 router = APIRouter()
@@ -67,6 +68,9 @@ def validate_dish_for_user(
     restaurant: Restaurant,
     profile: UserProfile,
 ):
+    # Enforce the user's saved city before allowing cart or checkout actions.
+    validate_restaurant_city_for_user(restaurant, profile)
+
     if not restaurant.is_open:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

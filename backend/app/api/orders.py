@@ -1,8 +1,12 @@
-
+import os
 import hashlib
 import json
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
+
+import time
+from fastapi.responses import StreamingResponse
+from fastapi import Header
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
@@ -19,6 +23,8 @@ from app.models import (
     OrderConfirmation,
     User,
     UserProfile,
+    OrderStatusHistory,
+    Restaurant,
 )
 from app.api.auth import get_current_user
 from app.api.cart import validate_dish_for_user
@@ -31,9 +37,19 @@ router = APIRouter()
 # Request / response schemas
 # -------------------------
 
+ORDER_STATUS_TRANSITIONS = {
+    "PLACED": {"ACCEPTED"},
+    "ACCEPTED": {"PREPARING"},
+    "PREPARING": {"OUT_FOR_DELIVERY"},
+    "OUT_FOR_DELIVERY": {"DELIVERED"},
+}
+
 class PlaceOrderRequest(BaseModel):
     confirmation_id: str
 
+class UpdateOrderStatusRequest(BaseModel):
+    status: str
+    note: str | None = Field(default=None, max_length=255)
 
 class OrderItemResponse(BaseModel):
     dish_id: str
@@ -388,6 +404,15 @@ def place_order(
         db.add(order)
         db.flush()
 
+        db.add(
+            OrderStatusHistory(
+                order_id=order.id,
+                previous_status=None,
+                status="PLACED",
+                note="Order placed successfully",
+            )
+        )
+
         for item in items:
             db.add(
                 OrderItem(
@@ -433,22 +458,42 @@ def place_order(
 def list_orders(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    limit: int | None = None,
+    status: str | None = None,
+    restaurant_name: str | None = None,
 ):
-    orders = (
-        db.execute(
-            select(Order)
-            .where(Order.user_id == current_user.id)
-            .options(
-                joinedload(Order.restaurant),
-                joinedload(Order.items),
-            )
-            .order_by(Order.created_at.desc())
-        )
-        .unique()
-        .scalars()
-        .all()
-    )
+    """List the authenticated user's orders, newest first.
 
+    Optional filters are also used by the Genie MCP order-history tools.
+    A missing limit preserves the existing REST API behaviour (all orders).
+    """
+    if limit is not None and not 1 <= limit <= 100:
+        raise HTTPException(status_code=400, detail="limit must be between 1 and 100")
+
+    normalized_status = status.strip().upper() if status else None
+    valid_statuses = {
+        "PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY",
+        "DELIVERED", "CANCELLED",
+    }
+    if normalized_status and normalized_status not in valid_statuses:
+        raise HTTPException(status_code=400, detail="Invalid order status")
+
+    query = (
+        select(Order)
+        .where(Order.user_id == current_user.id)
+        .options(joinedload(Order.restaurant), joinedload(Order.items))
+        .order_by(Order.created_at.desc())
+    )
+    if normalized_status:
+        query = query.where(Order.status == normalized_status)
+    if restaurant_name and restaurant_name.strip():
+        query = query.join(Order.restaurant).where(
+            Restaurant.name.ilike(f"%{restaurant_name.strip()}%")
+        )
+    if limit is not None:
+        query = query.limit(limit)
+
+    orders = db.execute(query).unique().scalars().all()
     return [build_order_response(order) for order in orders]
 
 
@@ -498,11 +543,290 @@ def cancel_order(
             detail=f"Cannot cancel an order in {order.status} status",
         )
 
+    previous_status = order.status
+
     order.status = "CANCELLED"
     order.status_updated_at = datetime.now(timezone.utc)
+
+    db.add(
+        OrderStatusHistory(
+            order_id=order.id,
+            previous_status=previous_status,
+            status="CANCELLED",
+            note="Order cancelled by customer",
+        )
+    )
 
     db.commit()
 
     saved_order = load_order(db, order_id, current_user.id)
 
     return build_order_response(saved_order)
+
+@router.patch("/orders/{order_id}/status", response_model=OrderResponse)
+def update_order_status(
+    order_id: str,
+    request: UpdateOrderStatusRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    # Restrict this simulator to development environments.
+    if os.getenv("APP_ENV", "development") != "development":
+        raise HTTPException(
+            status_code=403,
+            detail="Status simulator is disabled outside development",
+        )
+
+    new_status = request.status.strip().upper()
+
+    if new_status not in {
+        "ACCEPTED",
+        "PREPARING",
+        "OUT_FOR_DELIVERY",
+        "DELIVERED",
+    }:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid target status",
+        )
+
+    try:
+        order = db.scalar(
+            select(Order)
+            .where(
+                Order.id == order_id,
+                Order.user_id == current_user.id,
+            )
+            .with_for_update()
+        )
+
+        if order is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Order not found",
+            )
+
+        allowed = ORDER_STATUS_TRANSITIONS.get(order.status, set())
+
+        if new_status not in allowed:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid transition: {order.status} -> {new_status}",
+            )
+
+        previous_status = order.status
+        now = datetime.now(timezone.utc)
+
+        order.status = new_status
+        order.status_updated_at = now
+
+        db.add(
+            OrderStatusHistory(
+                order_id=order.id,
+                previous_status=previous_status,
+                status=new_status,
+                note=request.note or f"Order status updated to {new_status}",
+                changed_at=now,
+            )
+        )
+
+        db.commit()
+
+        saved_order = load_order(db, order_id, current_user.id)
+        return build_order_response(saved_order)
+
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        raise
+
+
+
+# -------------------------
+# Order status history
+# -------------------------
+
+@router.get("/orders/{order_id}/history")
+def get_order_status_history(
+    order_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    # Verify that the authenticated customer owns this order.
+    order = db.scalar(
+        select(Order).where(
+            Order.id == order_id,
+            Order.user_id == current_user.id,
+        )
+    )
+
+    if order is None:
+        raise HTTPException(status_code=404, detail="Order not found")
+
+    records = db.scalars(
+        select(OrderStatusHistory)
+        .where(OrderStatusHistory.order_id == order_id)
+        .order_by(
+            OrderStatusHistory.changed_at.asc(),
+            OrderStatusHistory.id.asc(),
+        )
+    ).all()
+
+    return [
+        {
+            "id": record.id,
+            "previous_status": record.previous_status,
+            "status": record.status,
+            "note": record.note,
+            "changed_at": record.changed_at,
+        }
+        for record in records
+    ]
+
+
+@router.get("/orders/{order_id}/stream")
+def stream_order_status(
+    order_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    last_event_id: str | None = Header(
+        default=None,
+        alias="Last-Event-ID",
+    ),
+):
+    # Verify that this order belongs to the authenticated user.
+    order = db.scalar(
+        select(Order).where(
+            Order.id == order_id,
+            Order.user_id == current_user.id,
+        )
+    )
+
+    if order is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Order not found",
+        )
+
+    def event_generator():
+        cursor_id = None
+
+        # Resolve the last event received by the client.
+        if last_event_id:
+            cursor = db.scalar(
+                select(OrderStatusHistory).where(
+                    OrderStatusHistory.id == last_event_id,
+                    OrderStatusHistory.order_id == order_id,
+                )
+            )
+
+            if cursor is not None:
+                cursor_id = cursor.id
+
+        # Send current status when this is a new connection
+        # or when the supplied cursor cannot be resolved.
+        if cursor_id is None:
+            db.expire_all()
+
+            current_order = db.get(Order, order_id)
+
+            latest_history = db.scalar(
+                select(OrderStatusHistory)
+                .where(OrderStatusHistory.order_id == order_id)
+                .order_by(
+                    OrderStatusHistory.changed_at.desc(),
+                    OrderStatusHistory.id.desc(),
+                )
+                .limit(1)
+            )
+
+            payload = {
+                "order_id": order_id,
+                "status": current_order.status,
+                "note": "Current order status",
+                "changed_at": (
+                    current_order.status_updated_at.isoformat()
+                ),
+            }
+
+            if latest_history is not None:
+                cursor_id = latest_history.id
+
+            event_id = (
+                f"id: {cursor_id}\n"
+                if cursor_id
+                else ""
+            )
+
+            yield (
+                f"{event_id}"
+                "event: order_status\n"
+                f"data: {json.dumps(payload)}\n\n"
+            )
+
+            if current_order.status in {"DELIVERED", "CANCELLED"}:
+                return
+
+        # Poll PostgreSQL for new history records.
+        while True:
+            time.sleep(2)
+
+            db.expire_all()
+
+            current_order = db.get(Order, order_id)
+
+            if current_order is None:
+                return
+
+            history_records = db.scalars(
+                select(OrderStatusHistory)
+                .where(
+                    OrderStatusHistory.order_id == order_id
+                )
+                .order_by(
+                    OrderStatusHistory.changed_at.asc(),
+                    OrderStatusHistory.id.asc(),
+                )
+            ).all()
+
+            cursor_found = cursor_id is None
+
+            for record in history_records:
+                if not cursor_found:
+                    if record.id == cursor_id:
+                        cursor_found = True
+                    continue
+
+                cursor_id = record.id
+
+                payload = {
+                    "order_id": order_id,
+                    "previous_status": record.previous_status,
+                    "status": record.status,
+                    "note": record.note,
+                    "changed_at": record.changed_at.isoformat(),
+                }
+
+                yield (
+                    f"id: {record.id}\n"
+                    "event: order_status\n"
+                    f"data: {json.dumps(payload)}\n\n"
+                )
+
+                if record.status in {"DELIVERED", "CANCELLED"}:
+                    return
+
+            # Send a heartbeat if no new status was available.
+            yield ": heartbeat\n\n"
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
+    )

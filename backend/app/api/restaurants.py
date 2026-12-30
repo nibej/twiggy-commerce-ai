@@ -14,6 +14,7 @@ from app.models.catalog import Dish, Restaurant
 import math
 
 from app.services.delivery import calculate_delivery_estimate
+from app.services.location import normalize_city, validate_restaurant_city_for_user
 
 optional_bearer = HTTPBearer(auto_error=False)
 
@@ -155,6 +156,10 @@ def get_restaurant_menu(
 
     # 2. Load profile if a JWT was supplied
     profile = get_optional_profile(credentials, db)
+
+    # Authenticated users can only browse menus in their saved profile city.
+    if profile is not None:
+        validate_restaurant_city_for_user(restaurant, profile)
 
     # 3. Explicit query filters override saved profile settings
     effective_diet = (
@@ -330,21 +335,33 @@ def search_restaurants(
         else profile.longitude if profile else None
     )
 
-    # Explicit city overrides the default city filter.
-    # Otherwise, use the authenticated user's city.
-    effective_city = (
-        city.strip()
-        if city
-        else profile.city.strip() if profile and profile.city else None
+    # An authenticated user's saved city is authoritative.
+    # An explicit city may narrow the request only when it matches that city.
+    profile_city = (
+        profile.city.strip()
+        if profile and profile.city and profile.city.strip()
+        else None
     )
 
-    # The delivery origin remains the customer's profile city
-    # even if they explicitly filter restaurants by another city.
-    origin_city = (
-        profile.city.strip()
-        if profile and profile.city
-        else city.strip() if city else None
-    )
+    if profile is not None and profile_city is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Please set your city in your profile before searching restaurants.",
+        )
+
+    if profile_city and city and normalize_city(city) != normalize_city(profile_city):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"Your profile city is {profile_city}. "
+                "You can only search restaurants in your profile city."
+            ),
+        )
+
+    effective_city = profile_city or (city.strip() if city else None)
+
+    # Use the authenticated profile's delivery origin whenever available.
+    origin_city = profile_city or (city.strip() if city else None)
 
     has_origin = (
         origin_lat is not None and origin_lng is not None

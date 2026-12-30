@@ -1,4 +1,6 @@
+from datetime import datetime, timedelta, timezone
 from typing import Literal
+from uuid import uuid4
 from types import SimpleNamespace
 from fastapi import HTTPException
 from fastapi.security import HTTPAuthorizationCredentials
@@ -6,6 +8,11 @@ from app.models.account import User
 from mcp.server.fastmcp import FastMCP, Context
 
 from app.core.database import SessionLocal
+
+from app.api.auth import (
+    update_profile as rest_update_profile,
+    ProfileUpdateRequest,
+)
 
 from app.api.restaurants import (
     search_restaurants as rest_search_restaurants,
@@ -27,8 +34,14 @@ from app.api.orders import (
     place_order as rest_place_order,
     track_order as rest_track_order,
     cancel_order as rest_cancel_order,
+    list_orders as rest_list_orders,
     PlaceOrderRequest,
 )
+
+# Short-lived, user-bound profile update confirmations.
+# A profile change is staged first and only applied after a separate confirmation.
+_pending_profile_updates: dict[str, dict] = {}
+
 
 mcp = FastMCP(
     name="Twiggy MCP Server",
@@ -106,6 +119,163 @@ def get_my_profile(ctx: Context) -> dict:
         db.close()
 
 
+
+# -------------------------
+# Profile management MCP tools
+# -------------------------
+
+@mcp.tool()
+def prepare_profile_update(
+    ctx: Context,
+    city: str | None = None,
+    diet: Literal["veg", "jain", "eggetarian", "nonveg"] | None = None,
+    allergens: list[str] | None = None,
+    default_budget: int | None = None,
+) -> dict:
+    """
+    Prepare a profile change for the authenticated customer.
+    This tool does NOT save changes. The customer must explicitly
+    approve the returned proposed changes in a separate message.
+    """
+    credentials = get_bearer_credentials(ctx, required=True)
+
+    updates = {}
+    if city is not None:
+        city = city.strip()
+        if len(city) < 2 or len(city) > 80:
+            raise ValueError("City must contain between 2 and 80 characters")
+        updates["city"] = city
+        # Existing coordinates belong to the previous city.
+        updates["latitude"] = None
+        updates["longitude"] = None
+
+    if diet is not None:
+        updates["diet"] = diet
+
+    if allergens is not None:
+        cleaned_allergens = []
+        for allergen in allergens:
+            value = allergen.strip().lower()
+            if value and value not in cleaned_allergens:
+                cleaned_allergens.append(value)
+        updates["allergens"] = cleaned_allergens
+
+    if default_budget is not None:
+        if default_budget <= 0:
+            raise ValueError("Default budget must be greater than zero")
+        updates["default_budget"] = default_budget
+
+    if not updates:
+        raise ValueError("Provide at least one profile field to update")
+
+    db = SessionLocal()
+    try:
+        profile = get_optional_profile(credentials, db)
+        if profile is None:
+            raise ValueError("User profile not found")
+
+        confirmation_id = str(uuid4())
+        expires_at = datetime.now(timezone.utc) + timedelta(minutes=5)
+
+        # Keep only the requested customer-facing fields in the preview.
+        proposed = {
+            key: value
+            for key, value in updates.items()
+            if key not in {"latitude", "longitude"}
+        }
+        current = {
+            key: getattr(profile, key)
+            for key in proposed
+        }
+
+        _pending_profile_updates[confirmation_id] = {
+            "user_id": profile.user_id,
+            "updates": updates,
+            "expires_at": expires_at,
+        }
+
+        # Remove expired pending requests.
+        now = datetime.now(timezone.utc)
+        for key, pending in list(_pending_profile_updates.items()):
+            if pending["expires_at"] <= now:
+                _pending_profile_updates.pop(key, None)
+
+        return {
+            "prepared": True,
+            "confirmation_id": confirmation_id,
+            "expires_in_seconds": 300,
+            "current_profile": current,
+            "proposed_profile": proposed,
+            "message": (
+                "No changes have been saved. Ask the customer to explicitly "
+                "confirm these exact changes before calling confirm_profile_update."
+            ),
+        }
+    except HTTPException as exc:
+        raise ValueError(str(exc.detail)) from exc
+    finally:
+        db.close()
+
+
+@mcp.tool()
+def confirm_profile_update(
+    confirmation_id: str,
+    ctx: Context,
+) -> dict:
+    """
+    Apply a previously prepared profile update after the customer
+    explicitly approves the exact proposed changes.
+    """
+    if not confirmation_id or not confirmation_id.strip():
+        raise ValueError("A profile update confirmation ID is required")
+
+    credentials = get_bearer_credentials(ctx, required=True)
+    db = SessionLocal()
+    try:
+        profile = get_optional_profile(credentials, db)
+        if profile is None:
+            raise ValueError("User profile not found")
+
+        pending = _pending_profile_updates.get(confirmation_id)
+        if pending is None:
+            raise ValueError(
+                "Profile update confirmation is invalid or has expired. "
+                "Prepare the profile update again."
+            )
+
+        if pending["user_id"] != profile.user_id:
+            raise ValueError("This profile update belongs to another user")
+
+        if pending["expires_at"] <= datetime.now(timezone.utc):
+            _pending_profile_updates.pop(confirmation_id, None)
+            raise ValueError(
+                "Profile update confirmation has expired. Prepare it again."
+            )
+
+        user = db.get(User, profile.user_id)
+        if user is None or not user.is_active:
+            raise ValueError("Authenticated user not found or inactive")
+
+        request = ProfileUpdateRequest(**pending["updates"])
+        result = rest_update_profile(
+            request=request,
+            current_user=user,
+            db=db,
+        )
+
+        _pending_profile_updates.pop(confirmation_id, None)
+
+        return {
+            "updated": True,
+            "profile": result.model_dump(mode="json"),
+            "message": "The customer profile was updated successfully.",
+        }
+    except HTTPException as exc:
+        raise ValueError(str(exc.detail)) from exc
+    finally:
+        db.close()
+
+
 @mcp.tool()
 def search_restaurants(
     city: str | None = None,
@@ -127,9 +297,9 @@ def search_restaurants(
     Supports city, cuisine, rating, price band, availability,
     distance, delivery ETA, sorting and pagination.
 
-    When an authenticated user calls this tool, their saved city
-    and coordinates are used as defaults.
-    Explicit arguments override saved location information.
+    For authenticated users, the saved profile city is authoritative.
+    Supplying a different city is rejected. Saved coordinates are used
+    as defaults unless explicit coordinates are supplied.
     """
 
     if ctx is None:
@@ -566,3 +736,54 @@ def cancel_order(
 
     finally:
         db.close()
+
+@mcp.tool()
+def get_my_orders(
+    ctx: Context,
+    limit: int = 10,
+    status: Literal[
+        "PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY",
+        "DELIVERED", "CANCELLED",
+    ] | None = None,
+    restaurant_name: str | None = None,
+) -> dict:
+    """List the authenticated customer's recent orders, newest first."""
+    if not 1 <= limit <= 50:
+        raise ValueError("limit must be between 1 and 50")
+    if restaurant_name is not None:
+        restaurant_name = restaurant_name.strip()
+        if not restaurant_name:
+            restaurant_name = None
+        elif len(restaurant_name) > 160:
+            raise ValueError("restaurant_name cannot exceed 160 characters")
+
+    credentials = get_bearer_credentials(ctx, required=True)
+    db = SessionLocal()
+    try:
+        profile = get_optional_profile(credentials, db)
+        if profile is None:
+            raise ValueError("User profile not found")
+        current_user = SimpleNamespace(id=profile.user_id)
+        result = rest_list_orders(
+            current_user=current_user,
+            db=db,
+            limit=limit,
+            status=status,
+            restaurant_name=restaurant_name,
+        )
+        orders = [order.model_dump(mode="json") for order in result]
+        return {"count": len(orders), "orders": orders}
+    except HTTPException as exc:
+        raise ValueError(str(exc.detail)) from exc
+    finally:
+        db.close()
+
+
+@mcp.tool()
+def get_my_latest_order(ctx: Context) -> dict:
+    """Get the authenticated customer's most recent order and its status."""
+    result = get_my_orders(ctx=ctx, limit=1)
+    if not result["orders"]:
+        return {"found": False, "message": "You have not placed any orders yet."}
+    return {"found": True, "order": result["orders"][0]}
+

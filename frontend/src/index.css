@@ -939,3 +939,262 @@ input:focus {
   .genie-widget { right: 12px; bottom: 12px; }
   .genie-panel { height: min(540px, calc(100vh - 90px)); }
 }
+
+.genie-tool-trace {
+  margin-bottom: 10px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.04);
+  font-size: 12px;
+}
+
+.genie-tool-item {
+  display: flex;
+  gap: 7px;
+  align-items: center;
+  margin: 4px 0;
+}
+
+.genie-streaming-indicator {
+  display: inline-block;
+  margin-left: 2px;
+  animation: genie-blink 0.8s infinite;
+}
+
+@keyframes genie-blink {
+  50% {
+    opacity: 0;
+  }
+}
+
+
+/* Live order status stream */
+.order-live-panel {
+  margin: 18px 0 22px;
+  padding: 16px;
+  background: #faf9f6;
+  border: 1px solid #eeeeee;
+  border-radius: 12px;
+}
+
+.order-live-heading {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+  font-size: 14px;
+}
+
+.order-live-connection {
+  margin-left: auto;
+  color: #777;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.order-live-indicator {
+  width: 9px;
+  height: 9px;
+  flex: 0 0 9px;
+  border-radius: 50%;
+  background: #b7b7b7;
+}
+
+.order-live-indicator.is-live {
+  background: #16834b;
+  box-shadow: 0 0 0 3px rgba(22, 131, 75, 0.12);
+}
+
+.order-live-timeline {
+  list-style: none;
+  margin: 16px 0 0;
+  padding: 0 0 0 4px;
+}
+
+.order-live-event {
+  position: relative;
+  display: flex;
+  gap: 12px;
+  padding: 0 0 16px;
+}
+
+.order-live-event:not(:last-child)::before {
+  position: absolute;
+  content: "";
+  left: 4px;
+  top: 11px;
+  bottom: -1px;
+  width: 1px;
+  background: #d9d9d9;
+}
+
+.order-live-event-marker {
+  position: relative;
+  z-index: 1;
+  width: 9px;
+  height: 9px;
+  flex: 0 0 9px;
+  margin-top: 4px;
+  border-radius: 50%;
+  background: #16834b;
+}
+
+.order-live-event-content {
+  min-width: 0;
+}
+
+.order-live-event-content strong {
+  font-size: 13px;
+}
+
+.order-live-event-content p {
+  margin: 3px 0;
+  color: #666;
+  font-size: 12px;
+}
+
+.order-live-event-content time,
+.order-live-empty,
+.order-live-error {
+  color: #777;
+  font-size: 11px;
+}
+
+.order-live-empty,
+.order-live-error {
+  margin: 12px 0 0;
+}
+
+.order-live-error {
+  color: #b42318;
+}
+
+
+/* My Profile - restore the two-column card layout */
+.profile-section {
+  max-width: 900px;
+  margin: 0 auto;
+}
+
+.profile-section > h1 {
+  margin: 8px 0;
+  font-size: clamp(30px, 4vw, 40px);
+}
+
+.profile-section > .muted {
+  margin: 0 0 26px;
+  line-height: 1.6;
+}
+
+.profile-card {
+  display: block;
+  margin-top: 24px;
+  padding: 28px;
+  background: #fff;
+  border: 1px solid #eeeeee;
+  border-radius: 16px;
+  box-shadow: 0 8px 28px rgba(35, 28, 20, 0.045);
+}
+
+.profile-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 22px 20px;
+}
+
+.profile-form-grid .field {
+  min-width: 0;
+  gap: 8px;
+}
+
+.profile-form-grid label {
+  color: #333;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.profile-form-grid input,
+.profile-form-grid select,
+.profile-form-grid textarea {
+  width: 100%;
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid #e5e5e5;
+  border-radius: 9px;
+  outline: none;
+  background: #fff;
+  color: #242424;
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.4;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.profile-form-grid select {
+  min-height: 46px;
+  cursor: pointer;
+}
+
+.profile-form-grid textarea {
+  min-height: 96px;
+  resize: vertical;
+}
+
+.profile-form-grid input:focus,
+.profile-form-grid select:focus,
+.profile-form-grid textarea:focus {
+  border-color: #e85d25;
+  box-shadow: 0 0 0 3px rgba(232, 93, 37, 0.1);
+}
+
+.profile-form-grid input:disabled {
+  color: #777;
+  background: #f7f7f7;
+  cursor: not-allowed;
+}
+
+.profile-full-width {
+  grid-column: 1 / -1;
+}
+
+.profile-help {
+  color: #858585;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.profile-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 12px;
+  margin-top: 26px;
+  padding-top: 20px;
+  border-top: 1px solid #eeeeee;
+}
+
+.profile-actions button {
+  min-width: 120px;
+}
+
+@media (max-width: 650px) {
+  .profile-card {
+    padding: 20px;
+  }
+
+  .profile-form-grid {
+    grid-template-columns: 1fr;
+    gap: 18px;
+  }
+
+  .profile-full-width {
+    grid-column: auto;
+  }
+
+  .profile-actions {
+    flex-direction: column-reverse;
+  }
+
+  .profile-actions button {
+    width: 100%;
+  }
+}

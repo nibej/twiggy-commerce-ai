@@ -1,4 +1,3 @@
-
 from datetime import datetime, timezone
 from uuid import uuid4
 
@@ -11,7 +10,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.models.catalog import Base
+from app.models.catalog import Base, Restaurant
 
 
 class Order(Base):
@@ -89,6 +88,12 @@ class Order(Base):
     )
 
     restaurant: Mapped["Restaurant"] = relationship()
+
+    status_history: Mapped[list["OrderStatusHistory"]] = relationship(
+        back_populates="order",
+        cascade="all, delete-orphan",
+        order_by="OrderStatusHistory.changed_at",
+    )
 
 
 class OrderItem(Base):
@@ -186,4 +191,52 @@ class OrderConfirmation(Base):
         DateTime(timezone=True),
         default=lambda: datetime.now(timezone.utc),
         nullable=False,
+    )
+
+class OrderStatusHistory(Base):
+    __tablename__ = "order_status_history"
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('PLACED', 'ACCEPTED', 'PREPARING', "
+            "'OUT_FOR_DELIVERY', 'DELIVERED', 'CANCELLED')",
+            name="ck_order_status_history_status",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(
+        String(36),
+        primary_key=True,
+        default=lambda: str(uuid4()),
+    )
+
+    order_id: Mapped[str] = mapped_column(
+        ForeignKey("orders.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    previous_status: Mapped[str | None] = mapped_column(
+        String(30),
+        nullable=True,
+    )
+
+    status: Mapped[str] = mapped_column(
+        String(30),
+        nullable=False,
+    )
+
+    note: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+    )
+
+    changed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+    order: Mapped["Order"] = relationship(
+        back_populates="status_history"
     )
