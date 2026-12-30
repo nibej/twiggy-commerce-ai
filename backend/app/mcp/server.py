@@ -6,6 +6,7 @@ from fastapi import HTTPException
 from fastapi.security import HTTPAuthorizationCredentials
 from app.models.account import User
 from mcp.server.fastmcp import FastMCP, Context
+from mcp.server.transport_security import TransportSecuritySettings
 
 from app.core.database import SessionLocal
 
@@ -48,6 +49,12 @@ mcp = FastMCP(
     stateless_http=True,
     json_response=True,
     streamable_http_path="/",
+    transport_security=TransportSecuritySettings(
+        allowed_hosts=[
+            "twiggy-commerce-ai.onrender.com",
+            "twiggy-commerce-ai.onrender.com:*",
+        ],
+    ),
 )
 
 
